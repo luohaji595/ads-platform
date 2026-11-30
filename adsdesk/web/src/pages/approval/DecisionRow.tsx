@@ -8,6 +8,8 @@ export function DecisionRow({
   mark,
   reason,
   busy,
+  readOnly = false,
+  highlighted = false,
   onMark,
   onReason,
   onSubmit,
@@ -17,6 +19,8 @@ export function DecisionRow({
   mark?: Mark[number]
   reason: string
   busy: boolean
+  readOnly?: boolean
+  highlighted?: boolean
   onMark: (id: number, verdict: Mark[number]) => void
   onReason: (id: number, text: string) => void
   onSubmit: (d: Decision) => void
@@ -24,7 +28,10 @@ export function DecisionRow({
 }) {
   const id = d.decision_id
   return (
-    <div style={{ borderTop: '1px solid var(--line)', paddingTop: 10, marginTop: 10 }}>
+    <div
+      data-decision-id={id ?? undefined}
+      className={`decision-item${highlighted ? ' row-highlight' : ''}`}
+    >
       <div className="row">
         <b>{d.entity_label}</b>
         <span className="tag">{d.rule_id}</span>
@@ -49,23 +56,23 @@ export function DecisionRow({
       <div className="row" style={{ marginTop: 8 }}>
         <button
           className={`btn ${mark === 'approve' ? 'primary' : ''}`}
-          disabled={busy}
+          disabled={busy || readOnly}
           onClick={() => id != null && onMark(id, 'approve')}
         >
           批
         </button>
         <button
           className={`btn ${mark === 'reject' ? 'danger' : ''}`}
-          disabled={busy}
+          disabled={busy || readOnly}
           onClick={() => id != null && onMark(id, 'reject')}
         >
           不批
         </button>
-        <button className="btn" disabled={busy || !mark} onClick={() => onSubmit(d)}>
+        <button className="btn" disabled={busy || readOnly || !mark} onClick={() => onSubmit(d)}>
           提交
         </button>
         {d.status === 'approved' && (
-          <button className="btn primary" disabled={busy} onClick={() => onExecuted(d)}>
+          <button className="btn primary" disabled={busy || readOnly} onClick={() => onExecuted(d)}>
             已改
           </button>
         )}
@@ -78,6 +85,7 @@ export function DecisionRow({
           <input
             type="text"
             placeholder="为什么不批（可选）"
+            disabled={busy || readOnly}
             value={id != null ? reason : ''}
             onChange={(e) => id != null && onReason(id, e.target.value)}
             style={{ flex: 1, minWidth: 200 }}

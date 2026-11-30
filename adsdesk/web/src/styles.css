@@ -682,6 +682,135 @@ details.disclosure > summary .disclosure-right {
   border-color: rgba(165, 180, 252, 0.55); color: var(--accent); background: var(--blue-weak);
 }
 
+/* ══════════════════════ 通用微件与跨页签高亮 ══════════════════════ */
+.nowrap { white-space: nowrap; }
+.tag-gap { margin-left: 6px; }
+.section-subhead { margin: 14px 0 6px; }
+.section-foot { margin-top: 10px; }
+.empty-title { font-size: 13px; color: var(--ink); }
+
+.decision-item {
+  border-top: 1px solid var(--line);
+  padding: 10px 8px 6px;
+  margin-top: 10px;
+  border-radius: var(--radius-xs);
+  transition: background .25s ease, box-shadow .25s ease;
+}
+.row-highlight,
+tr.row-highlight > td {
+  background: rgba(129, 140, 248, 0.15) !important;
+  box-shadow: inset 3px 0 0 var(--accent), 0 0 0 1px rgba(165, 180, 252, 0.34);
+  animation: row-flash 2.2s ease-out;
+}
+@keyframes row-flash {
+  0% { background: rgba(165, 180, 252, 0.30); }
+  100% { background: rgba(129, 140, 248, 0.15); }
+}
+
+/* ══════════════════════ 历史奏折栏 & 驾驶舱上下文栏 ══════════════════════ */
+.context-bar,
+.run-bar { margin-bottom: 12px; }
+.context-bar-row,
+.run-bar-row {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+}
+.context-field { display: flex; align-items: center; gap: 8px; }
+.context-label {
+  font-size: 12px; color: var(--muted); white-space: nowrap;
+}
+.context-select,
+.run-select {
+  width: auto !important; min-width: 190px; max-width: 320px;
+  padding: 4px 10px !important; font-size: 13px;
+}
+.context-meta {
+  margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+.run-hist-warn { margin-top: 10px; }
+
+/* ══════════════════════ 策略认领 / 当前生效规矩 ══════════════════════ */
+.policy-item {
+  border-top: 1px solid var(--line);
+  padding-top: 10px; margin-top: 10px;
+}
+.policy-item.expired { opacity: 0.72; }
+.policy-evidence { margin: 6px 0; white-space: pre-wrap; }
+.policy-actions { margin-top: 8px; }
+.policy-expired-section {
+  margin-top: 14px; padding-top: 10px;
+  border-top: 1px dashed var(--line-strong);
+}
+.policy-expired-head { margin-bottom: 4px; }
+.policy-msg { margin-top: 8px; }
+
+/* ══════════════════════ 浪费审计面板 ══════════════════════ */
+.wa-panel { margin-bottom: 14px; }
+.wa-controls {
+  display: flex; align-items: center; gap: 12px 18px; flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.wa-ctrl-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.wa-ctrl-label { font-size: 11px; color: var(--fg-weak); letter-spacing: 0.04em; }
+.wa-kpis { margin-bottom: 10px; }
+.wa-baseline {
+  display: flex; flex-wrap: wrap; gap: 6px 16px;
+  padding: 6px 10px; margin-bottom: 12px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-lo); border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.wa-filter-banner {
+  margin-bottom: 10px; padding: 6px 10px;
+  border-radius: var(--radius-xs);
+  background: var(--blue-weak); border: 1px solid rgba(165, 180, 252, 0.30);
+}
+.wa-table-wrap { overflow-x: auto; max-width: 100%; }
+.wa-row { cursor: pointer; }
+.wa-row.open td { background: rgba(165, 180, 252, 0.07); border-bottom-color: transparent; }
+.wa-term-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wa-chevron { color: var(--muted); font-size: 11px; width: 12px; display: inline-block; }
+.wa-tags-row { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; padding-left: 18px; }
+.wa-status-cell { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wa-samples { display: flex; gap: 4px; flex-wrap: wrap; max-width: 260px; }
+
+.wa-detail-row > td {
+  padding: 0 8px 12px; background: rgba(0, 0, 0, 0.14);
+  white-space: normal;
+}
+.wa-detail-box {
+  background: var(--surface-lo);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 10px;
+}
+.wa-detail-head { justify-content: space-between; }
+.wa-detail-metrics {
+  display: flex; flex-wrap: wrap; gap: 8px 18px;
+  font-size: 12px; color: var(--text-2);
+}
+.wa-progress-block { display: flex; flex-direction: column; gap: 5px; }
+.wa-progress-head { justify-content: space-between; }
+.wa-subtable-wrap { overflow-x: auto; max-width: 100%; }
+.wa-sub-title { margin-bottom: 4px; }
+.wa-subtable { font-size: 12px; }
+.wa-suppressed { display: flex; flex-direction: column; gap: 4px; }
+.wa-sup-item { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wa-gate-box {
+  display: flex; flex-direction: column; gap: 8px;
+  padding-top: 8px; border-top: 1px solid var(--line);
+}
+.wa-override-input { flex: 1 1 240px; }
+.wa-actions { gap: 8px; }
+
+@media (max-width: 760px) {
+  .context-meta { margin-left: 0; }
+  .context-select, .run-select { min-width: 150px; max-width: 100%; }
+  table.wa-table { display: table; width: 100%; }
+  table.wa-table tr.wa-detail-row > td { white-space: normal; padding: 6px 4px 10px; }
+  .wa-detail-box { position: sticky; left: 0; max-width: calc(100vw - 44px); }
+}
+
 /* ══════════════════════ 无障碍 / 降级 ══════════════════════ */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -8,12 +8,16 @@ export function ObservingCard({
   observing,
   notes,
   busy,
+  readOnly = false,
+  highlightedId = null,
   onOverride,
   onExecuted,
 }: {
   observing: Decision[]
   notes: string[]
   busy: boolean
+  readOnly?: boolean
+  highlightedId?: number | null
   onOverride: (d: Decision, reason: string) => void
   onExecuted: (d: Decision, target?: string | number | null) => void
 }) {
@@ -45,7 +49,15 @@ export function ObservingCard({
           <table className="tbl">
             <tbody>
               {held.map((d) => (
-                <tr key={`lk-${d.rule_id}-${d.entity_id}`}>
+                <tr
+                  key={`lk-${d.rule_id}-${d.entity_id}`}
+                  data-decision-id={d.decision_id ?? undefined}
+                  className={
+                    d.decision_id != null && highlightedId === d.decision_id
+                      ? 'row-highlight'
+                      : undefined
+                  }
+                >
                   <td title={d.entity_label}>{d.entity_label.slice(0, 26)}</td>
                   <td>
                     <span className="tag">{d.rule_id}</span>
@@ -80,7 +92,10 @@ export function ObservingCard({
                 const opened = id != null && openId === id
                 return (
                   <Fragment key={`wk-${d.rule_id}-${d.entity_id}`}>
-                    <tr>
+                    <tr
+                      data-decision-id={id ?? undefined}
+                      className={id != null && highlightedId === id ? 'row-highlight' : undefined}
+                    >
                       <td title={d.entity_label}>{d.entity_label.slice(0, 26)}</td>
                       <td>
                         <span className="tag">{d.rule_id}</span>
@@ -112,7 +127,11 @@ export function ObservingCard({
                         {st === 'approved' && (
                           <div className="row">
                             <span className="tag ok">已强制批准</span>
-                            <button className="btn primary" disabled={busy} onClick={() => onExecuted(d)}>
+                            <button
+                              className="btn primary"
+                              disabled={busy || readOnly}
+                              onClick={() => onExecuted(d)}
+                            >
                               已改
                             </button>
                           </div>
@@ -120,8 +139,14 @@ export function ObservingCard({
                         {st !== 'approved' && st !== 'executed' && !opened && (
                           <button
                             className="btn"
-                            disabled={busy || id == null}
-                            title={id == null ? '这条不在账本里，不能批' : '证据不够，但你可以拍板'}
+                            disabled={busy || readOnly || id == null}
+                            title={
+                              readOnly
+                                ? '历史奏折仅只读查看'
+                                : id == null
+                                  ? '这条不在账本里，不能批'
+                                  : '证据不够，但你可以拍板'
+                            }
                             onClick={() => {
                               if (id == null) return
                               setOpenId(id)

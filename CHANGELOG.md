@@ -8,6 +8,38 @@
 
 ---
 
+## v1.2 · 2026-11-30
+
+父提交 `f20bcd2` ｜ API 版本 3 → **4** ｜ 零新增前端依赖
+
+这一版在保持「单人 10 分钟作业流 + 零第三方 UI/图表依赖 + 人工审批闸门唯一」硬约束下，补齐了**浪费审计（高耗词 / 搜索词 / 词根聚合）**、**看板组合与时间窗切片**、**跨 Tab 一键联动**与**历史奏折只读回看**，详细拆解见 `docs/前台改造说明-2026-11-30.md`。
+
+### 一、后端接口与口径（`API_VERSION = 4`）
+
+| 位置 | 改动 | 守住的口径与修掉的隐患 |
+|---|---|---|
+| `adsdesk/api/routes/cockpit.py` | 新增 `GET /api/cockpit/waste-audit` | 支持 `granularity`（`keyword` / `search_term` / `root`）、`days`（`1..60`）、`portfolio`（含 `(无)`）、`risk`（`all` / `stop_loss` / `zero_orders` / `high_acos`）、`sort`（`cost` / `units` / `clicks` / `excess`）、`limit`；汇总只累加可加花费，绝不把百分比直接相加 |
+| `adsdesk/api/routes/cockpit.py` | 复用 `engine/facts.py` 与 `engine/scope.py` | 窗口复用 `date_window()`（扣末 2 天归因缓冲）、止损线复用 `DEFAULT_TARGET_ACOS = 0.30` 与组合口径 `aov`（无单回退全店并标明 `aov_source`）、统计线复用 `min_clicks()`、冷却态复用 `active_cooldowns()`；先建 `campaign_id -> portfolio` 映射再单表聚合，杜绝跨天 join 行膨胀 |
+| `adsdesk/api/routes/cockpit.py` | 严格区分零值与缺失（`I5`）及闸门边界（`I1`） | 零单或零销售时 `acos` / `cpa` 恒返回 `None`；作用域外组合或未进 `decision_log` 的词返回 `decision = null`（不造假决策）；`suppressed_reasons` 回落匹配引入 `_load_rank_target_ids`（`rank_target.status = 'active'`）、同规则活跃决策跳过与 `detail.cost` 消歧，避免同词多 `keyword_id` 串行误标 |
+| `adsdesk/api/routes/cockpit.py` | 扩展 `GET /api/cockpit/summary(days, portfolio)` | 透传 `days` / `portfolio` 给 `funnel` 并传 `days` 给 `portfolios` / `keywords`；`funnel` 同步支持 `portfolio='(无)'`；不传参时兼容原有行为 |
+| `adsdesk/api/main.py` | `API_VERSION = 4` | 与前端 `EXPECT_API = 4` 对齐，防改完接口未重启或未构建导致静默错位 |
+| `tests/test_waste_audit.py` | 新增 13 项单测（777 行） | 覆盖零单 `acos=None`、组合防膨胀、词根纯 Python 分词聚类、作用域外不造假 `decision_id`、`suppressed_reasons` 消歧与 `API_VERSION == 4` |
+
+### 二、前端重构与页面改造（零新依赖）
+
+- **看板拆解与上下文联动**：`Cockpit.tsx`（624 → 243 行）拆出 `pages/cockpit/` 下 `FunnelPanel.tsx`、`WasteAuditPanel.tsx`、`ConflictsTable.tsx`、`MarketSection.tsx`、`AttributionSection.tsx`、`PortfoliosAndKeywords.tsx` 与 `shared.ts`；顶部新增 `投放组合` 与 `7 / 14 / 30 天` 窗口切换条，并标注末 2 天归因排除与最新数据日。
+- **高耗词与词根主从排查（`WasteAuditPanel.tsx`）**：4 格口径汇总卡 + 主从明细表；零单 ACOS 统一经 `MetricCell.tsx` 渲染为 `—`；行内展开展示跨活动明细、样本点击进度、基线零单概率、`suppressed_reasons` 及闭环动作（`proposed` 跳转高亮、`observing` 行内 ≥8 字强制批准、`CopyButton.tsx` 复制活动+词、带上下文去「问账」）；词根聚合采用词边界正则分词匹配关联词并按来源粒度动态钻取到 `keyword` 或 `search_term`。
+- **补齐已有后端能力与技术债清理**：`Approval.tsx` 接入 `/api/memorial/list` 与 `/api/memorial/{run_id}` 支持历史奏折只读切换（锁定写控件）并响应跨 Tab 高亮定位；`PolicyList.tsx` 支持 `mode="active"` 接通 `/api/policy/active` 并挂进 `AgentPanel.tsx`；`Chat.tsx` 响应提问预填；移除 `src/` 下 3 份冗余 `*.bak-light` 旧备份并收口样式至 `styles.css`。
+
+### 三、验证（全部实跑通过）
+
+- `python3 -m unittest discover -s tests -q` → `Ran 136 tests` 全通过（原 123 项 + 新增 13 项）
+- `python3 adsdesk/api/selftest.py` → `56 通过 / 0 失败`
+- `cd adsdesk/web && npx tsc -b && npm run build` → `58 modules transformed`（`index-BKqRXMhv.js` 241.74 kB、`index-BGJ4gf5t.css` 24.56 kB），0 报错
+- 本地 `127.0.0.1:5273` 重启实测 `/api/health` 返回 `api_version: 4`；隔离 `/tmp` 副本 + 无头 Chrome 与内置浏览器抽检 `看板`（全店 / `JL-高位下拉` / 词根聚合 / 零单 `—` / 1440px 与 760px 零横向溢出）与 `今日一键台`（`#128` 历史只读锁定与 `回到最新 #129`）均通过，0 控制台/请求报错。
+
+---
+
 ## v1.1 · 2026-11-24
 
 提交 `5f29dee`（父 `b8dc2ba`）｜ 36 文件 ｜ +2983 / −1088 ｜ API 版本 2 → **3**

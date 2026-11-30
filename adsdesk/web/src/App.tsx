@@ -33,6 +33,8 @@ export default function App() {
   const [down, setDown] = useState<string | null>(null)
   const [apiVersion, setApiVersion] = useState<number | null>(null)
   const [signal, setSignal] = useState(0)
+  const [focusDecision, setFocusDecision] = useState<{ id: number; nonce: number } | null>(null)
+  const [prefillPrompt, setPrefillPrompt] = useState<{ text: string; nonce: number } | null>(null)
 
   const loadFresh = useCallback(() => {
     get<Freshness>('/meta/freshness')
@@ -66,6 +68,22 @@ export default function App() {
       return next
     })
   }, [])
+
+  const handleFocusDecision = useCallback(
+    (decisionId: number) => {
+      setFocusDecision((prev) => ({ id: decisionId, nonce: (prev?.nonce ?? 0) + 1 }))
+      goto('approval')
+    },
+    [goto],
+  )
+
+  const handleAskChat = useCallback(
+    (prompt: string) => {
+      setPrefillPrompt((prev) => ({ text: prompt, nonce: (prev?.nonce ?? 0) + 1 }))
+      goto('chat')
+    },
+    [goto],
+  )
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -153,13 +171,24 @@ export default function App() {
 
       <div className="wrap">
         <div hidden={tab !== 'approval'}>
-          <Approval freshness={fresh} signal={signal} onRefreshFresh={loadFresh} />
+          <Approval
+            active={tab === 'approval'}
+            freshness={fresh}
+            signal={signal}
+            focusDecision={focusDecision}
+            onRefreshFresh={loadFresh}
+          />
         </div>
         <div hidden={tab !== 'cockpit'}>
-          <Cockpit signal={signal} />
+          <Cockpit
+            signal={signal}
+            onRefreshFresh={loadFresh}
+            onFocusDecision={handleFocusDecision}
+            onAskChat={handleAskChat}
+          />
         </div>
         <div hidden={tab !== 'chat'}>
-          <Chat />
+          <Chat active={tab === 'chat'} prefill={prefillPrompt} />
         </div>
         <div hidden={tab !== 'agent'}>
           <AgentPanel signal={signal} />

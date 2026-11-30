@@ -38,7 +38,13 @@ function toBubble(t: ChatTurn): Bubble {
  *
  * 只基于广告数据与决策台账作答，回答下方标注对应奏折与决策出处。
  */
-export default function Chat() {
+export default function Chat({
+  active = true,
+  prefill = null,
+}: {
+  active?: boolean
+  prefill?: { text: string; nonce: number } | null
+}) {
   const [bubbles, setBubbles] = useState<Bubble[]>([])
   const [draft, setDraft] = useState('')
   const [asOf, setAsOf] = useState('')
@@ -48,6 +54,30 @@ export default function Chat() {
   const [loaded, setLoaded] = useState(false)
   const startedAt = useRef(0)
   const scroller = useRef<HTMLDivElement | null>(null)
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const appliedNonceRef = useRef(0)
+  const pendingFocusRef = useRef(false)
+
+  useEffect(() => {
+    if (!prefill || !prefill.text) return
+    if (prefill.nonce !== appliedNonceRef.current) {
+      appliedNonceRef.current = prefill.nonce
+      setDraft(prefill.text)
+      pendingFocusRef.current = true
+    }
+  }, [prefill])
+
+  useEffect(() => {
+    if (!active || !pendingFocusRef.current) return
+    pendingFocusRef.current = false
+    window.requestAnimationFrame(() => {
+      const el = textareaRef.current
+      if (el) {
+        el.focus()
+        el.setSelectionRange(el.value.length, el.value.length)
+      }
+    })
+  }, [active, prefill])
 
   useEffect(() => {
     let alive = true
@@ -179,6 +209,7 @@ export default function Chat() {
 
         <div className="chat-input">
           <textarea
+            ref={textareaRef}
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={onKeyDown}

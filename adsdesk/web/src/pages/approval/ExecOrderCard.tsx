@@ -1,5 +1,5 @@
 /** 执行单：把批过的动作压成一张「照着抄」的清单，支持一键复制与逐条标已改。 */
-import { useState } from 'react'
+import CopyButton from '../../components/CopyButton'
 import type { Decision } from '../../lib/api'
 import { showValue } from './shared'
 
@@ -8,6 +8,7 @@ export function ExecOrderCard({
   order,
   decisions,
   busy,
+  readOnly = false,
   msg,
   orderErr,
   onMakeOrder,
@@ -17,14 +18,12 @@ export function ExecOrderCard({
   order: any
   decisions: Decision[]
   busy: boolean
+  readOnly?: boolean
   msg: string | null
   orderErr?: string | null
   onMakeOrder: (all: Decision[]) => void
   onExecuted: (d: Decision, target?: string | number | null) => void
 }) {
-  const [copied, setCopied] = useState(false)
-  const [oneCopied, setOneCopied] = useState<number | null>(null)
-
   const pendingSubmitCount = approved.filter((d) => d.status !== 'approved').length
 
   const plain = approved
@@ -33,27 +32,6 @@ export function ExecOrderCard({
         `${i + 1}. ${d.entity_label}：${showValue(d.current_value)} → ${showValue(d.proposed_value)}`,
     )
     .join('\n')
-
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(plain)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1600)
-    } catch {
-      setCopied(false)
-    }
-  }
-
-  async function copyOne(it: any) {
-    const line = `${it.campaign_name || it.entity_label}：${it.current_value ?? '—'} → ${it.target_value ?? '—'}`
-    try {
-      await navigator.clipboard.writeText(line)
-      setOneCopied(it.item_id)
-      window.setTimeout(() => setOneCopied(null), 1600)
-    } catch {
-      setOneCopied(null)
-    }
-  }
 
   return (
     <div className="card">
@@ -85,12 +63,15 @@ export function ExecOrderCard({
           ))}
           <div className="spacer" />
           <div className="row">
-            <button className="btn primary" disabled={busy} onClick={() => onMakeOrder(approved)}>
+            <button
+              className="btn primary"
+              disabled={busy || readOnly}
+              title={readOnly ? '历史奏折仅只读查看' : undefined}
+              onClick={() => onMakeOrder(approved)}
+            >
               {pendingSubmitCount > 0 ? '提交并生成执行单' : '生成执行单'}
             </button>
-            <button className={`btn copy-btn ${copied ? 'done' : ''}`} onClick={copy} title="复制成纯文本">
-              {copied ? '已复制' : '复制清单'}
-            </button>
+            <CopyButton text={plain} label="复制清单" title="复制成纯文本" />
           </div>
         </>
       )}
@@ -116,6 +97,7 @@ export function ExecOrderCard({
           {(order.items || []).map((it: any) => {
             const dec = decisions.find((x) => x.decision_id === it.decision_id)
             const canMark = dec ? dec.status === 'approved' : true
+            const lineText = `${it.campaign_name || it.entity_label}：${it.current_value ?? '—'} → ${it.target_value ?? '—'}`
             return (
               <div
                 key={it.item_id}
@@ -127,13 +109,7 @@ export function ExecOrderCard({
                     {it.campaign_name || it.entity_label}：{it.current_value ?? '—'} →{' '}
                     <b>{it.target_value ?? '—'}</b>
                   </span>
-                  <button
-                    className="btn copy-btn"
-                    title="只复制这一条"
-                    onClick={() => copyOne(it)}
-                  >
-                    {oneCopied === it.item_id ? '已复制' : '复制'}
-                  </button>
+                  <CopyButton text={lineText} label="复制" title="只复制这一条" />
                 </div>
                 <div className="row" style={{ marginTop: 4 }}>
                   {it.executed_at ? (
@@ -141,7 +117,8 @@ export function ExecOrderCard({
                   ) : canMark ? (
                     <button
                       className="btn primary"
-                      disabled={busy}
+                      disabled={busy || readOnly}
+                      title={readOnly ? '历史奏折仅只读查看' : undefined}
                       onClick={() => onExecuted(dec ?? (it as any), it.target_value)}
                     >
                       已改

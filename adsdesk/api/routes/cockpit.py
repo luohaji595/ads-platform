@@ -14,14 +14,33 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
+import math
+import re
+import sys
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
 
 from api.db import read_conn
 # 结算缓冲的唯一真源在 agents/attribute.py：页面判「该回填了没」必须跟归因
 # agent 用同一个值，否则页面标红三天、agent 却按兵不动（或者反过来）。
 from agents.attribute import ATTR_SETTLE_LAG_DAYS
+
+_ENGINE = str(Path(__file__).resolve().parents[3] / "engine")
+if _ENGINE not in sys.path:
+    sys.path.insert(0, _ENGINE)
+from facts import (  # noqa: E402
+    DEFAULT_ATTR_EXCLUDE_DAYS,
+    DEFAULT_TARGET_ACOS,
+    active_cooldowns,
+    date_window as engine_date_window,
+    min_clicks as engine_min_clicks,
+    min_clicks_for_orders as engine_min_clicks_for_orders,
+    parse_ts as engine_parse_ts,
+)
+from scope import SCOPE_LABEL, SCOPE_PORTFOLIOS, campaign_predicate  # noqa: E402
 
 router = APIRouter()
 
@@ -40,7 +59,9 @@ def funnel(days: int = 30, portfolio: str | None = None):
     start, end = _days(days)
     where = "report_date between ? and ?"
     params: list = [start, end]
-    if portfolio:
+    if portfolio == "(无)":
+        where += " and portfolio_name is null"
+    elif portfolio:
         where += " and portfolio_name = ?"
         params.append(portfolio)
     with read_conn() as conn:
@@ -610,12 +631,18 @@ def _days_left(due: str | None) -> int | None:
 
 
 @router.get("/summary")
-def summary():
+def summary(days: int = 30, portfolio: str | None = None):
     """首屏六格的一张总表，省得前端并发打 6 个接口。"""
     out = {}
-    for name, fn in (("funnel", funnel), ("portfolios", portfolios),
-                     ("conflicts", conflicts), ("keywords", keywords),
-                     ("market", market), ("attribution", attribution)):
+    calls = (
+        ("funnel", lambda: funnel(days=days, portfolio=portfolio)),
+        ("portfolios", lambda: portfolios(days=days)),
+        ("conflicts", conflicts),
+        ("keywords", lambda: keywords(days=days)),
+        ("market", market),
+        ("attribution", attribution),
+    )
+    for name, fn in calls:
         try:
             out[name] = fn()
         except HTTPException as e:
@@ -843,4 +870,892 @@ def rank():
         "summary": {"n_targets": len(targets), "n_have_data": n_have,
                     "n_on_goal": n_on_goal},
         "note": note,
+    }
+
+
+# ════════════════════════════════════════════════════════════════
+# 浪费审计面板（Option A Step 1，只读事实 + 人审闸门关联）
+# ════════════════════════════════════════════════════════════════
+
+_WASTE_STOP_WORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "in", "into", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "with",
+})
+_WASTE_TOKEN_RE = re.compile(r"[a-z0-9\u4e00-\u9fff]+")
+_MATCH_TYPE_MAP = {"0": "EXACT", "1": "PHRASE", "2": "BROAD"}
+_STOP_LOSS_MULTIPLE = 3.0
+_DECISION_PRIORITY = {"proposed": 0, "approved": 1, "observing": 2, "executed": 3}
+_KEYWORD_RULES = frozenset({"R01", "R03", "R31", "R32"})
+_SEARCH_TERM_RULES = frozenset({"R02", "R04", "R21"})
+_VALID_GRANULARITIES = frozenset({"keyword", "search_term", "root"})
+_VALID_RISKS = frozenset({"all", "stop_loss", "zero_orders", "high_acos"})
+_VALID_SORTS = frozenset({"cost", "units", "clicks", "excess"})
+
+
+def _normalize_match_type(mt: str | None) -> str | None:
+    if mt is None:
+        return None
+    s = str(mt).strip()
+    if not s:
+        return None
+    return _MATCH_TYPE_MAP.get(s, s.upper())
+
+
+def _tokenize_roots(text: str) -> list[str]:
+    tokens = [
+        tok for tok in _WASTE_TOKEN_RE.findall((text or "").lower())
+        if tok and tok not in _WASTE_STOP_WORDS
+    ]
+    return list(dict.fromkeys(tokens))
+
+
+def _validate_waste_params(
+    granularity: str, days: int, risk: str, sort: str, limit: int,
+) -> None:
+    if granularity not in _VALID_GRANULARITIES:
+        raise HTTPException(422, f"无效 granularity: {granularity}")
+    if not (1 <= days <= 60):
+        raise HTTPException(422, f"days 必须在 1..60 之间，收到 {days}")
+    if risk not in _VALID_RISKS:
+        raise HTTPException(422, f"无效 risk: {risk}")
+    if sort not in _VALID_SORTS:
+        raise HTTPException(422, f"无效 sort: {sort}")
+    if not (1 <= limit <= 200):
+        raise HTTPException(422, f"limit 必须在 1..200 之间，收到 {limit}")
+
+
+def _resolve_waste_window(
+    conn, days: int, portfolio: str | None,
+) -> tuple[str, str, str | None]:
+    """Reuse engine/facts.py date_window; fall back to DB max date when scope has no rows."""
+    latest_all = conn.execute(
+        "select max(report_date) from fact_campaign_daily"
+    ).fetchone()[0]
+    if not latest_all:
+        start, end = engine_date_window(
+            days=days, exclude_days=DEFAULT_ATTR_EXCLUDE_DAYS, conn=conn,
+        )
+        return start, end, None
+    latest_scoped = conn.execute(
+        f"select max(report_date) from fact_campaign_daily where {campaign_predicate()}"
+    ).fetchone()[0]
+    if latest_scoped and (portfolio in SCOPE_PORTFOLIOS or latest_scoped == latest_all):
+        start, end = engine_date_window(
+            days=days, exclude_days=DEFAULT_ATTR_EXCLUDE_DAYS, conn=conn,
+        )
+        return start, end, latest_scoped
+    anchor_today = date.fromisoformat(latest_all) + timedelta(days=1)
+    start, end = engine_date_window(
+        days=days, exclude_days=DEFAULT_ATTR_EXCLUDE_DAYS, today=anchor_today,
+    )
+    return start, end, latest_all
+
+
+def _load_campaign_window(
+    conn, start: str, end: str,
+) -> tuple[dict[str, dict], list[dict]]:
+    """Map campaign_id -> portfolio & totals first to avoid row-inflating joins."""
+    rows = conn.execute(
+        """select campaign_id,
+                  max(campaign_name) as campaign_name,
+                  max(portfolio_name) as portfolio_name,
+                  coalesce(sum(clicks), 0) as clicks,
+                  coalesce(sum(ads_orders), 0) as orders,
+                  coalesce(sum(cost), 0.0) as cost,
+                  coalesce(sum(ads_sales), 0.0) as sales
+           from fact_campaign_daily
+           where report_date between ? and ?
+           group by campaign_id""",
+        (start, end),
+    ).fetchall()
+    campaign_map: dict[str, dict] = {}
+    pf_agg: dict[str, dict] = {}
+    for r in rows:
+        cid = str(r["campaign_id"])
+        raw_pf = r["portfolio_name"]
+        pf_label = raw_pf if (raw_pf is not None and raw_pf != "") else "(无)"
+        clicks = int(r["clicks"] or 0)
+        orders = int(r["orders"] or 0)
+        cost = float(r["cost"] or 0.0)
+        sales = float(r["sales"] or 0.0)
+        campaign_map[cid] = {
+            "campaign_id": cid,
+            "campaign_name": r["campaign_name"] or cid,
+            "portfolio_name": raw_pf,
+            "portfolio": pf_label,
+            "clicks": clicks,
+            "orders": orders,
+            "cost": cost,
+            "sales": sales,
+        }
+        p = pf_agg.setdefault(pf_label, {
+            "name": pf_label, "campaigns": 0,
+            "clicks": 0, "orders": 0, "cost": 0.0, "sales": 0.0,
+        })
+        p["campaigns"] += 1
+        p["clicks"] += clicks
+        p["orders"] += orders
+        p["cost"] += cost
+        p["sales"] += sales
+
+    portfolios_out = []
+    for p in sorted(pf_agg.values(), key=lambda x: (-x["cost"], x["name"])):
+        ck, od, co, sa = p["clicks"], p["orders"], p["cost"], p["sales"]
+        portfolios_out.append({
+            "name": p["name"],
+            "in_engine_scope": p["name"] in SCOPE_PORTFOLIOS,
+            "campaign_count": p["campaigns"],
+            "clicks": ck,
+            "orders": od,
+            "cost": round(co, 2),
+            "sales": round(sa, 2),
+            "cvr": round(od / ck, 6) if ck > 0 else None,
+            "acos": round(co / sa, 4) if (od > 0 and sa > 0) else None,
+            "aov": round(sa / od, 2) if (od > 0 and sa > 0) else None,
+        })
+    return campaign_map, portfolios_out
+
+
+def _compute_waste_baseline(
+    campaign_map: dict[str, dict],
+    selected_cids: list[str],
+    portfolio: str | None,
+) -> dict:
+    acct_orders = sum(c["orders"] for c in campaign_map.values())
+    acct_sales = sum(c["sales"] for c in campaign_map.values())
+    scope_clicks = sum(campaign_map[cid]["clicks"] for cid in selected_cids)
+    scope_orders = sum(campaign_map[cid]["orders"] for cid in selected_cids)
+    scope_sales = sum(campaign_map[cid]["sales"] for cid in selected_cids)
+
+    aov: float | None = None
+    aov_source: str | None = None
+    if portfolio is not None and scope_orders > 0 and scope_sales > 0:
+        aov = round(scope_sales / scope_orders, 2)
+        aov_source = "portfolio"
+    elif acct_orders > 0 and acct_sales > 0:
+        aov = round(acct_sales / acct_orders, 2)
+        aov_source = "account_fallback"
+
+    target_acos = float(DEFAULT_TARGET_ACOS)
+    unit_raw = (aov * target_acos) if aov is not None else None
+    unit_cost = round(unit_raw, 2) if unit_raw is not None else None
+    stop_loss_threshold = (
+        round(unit_raw * _STOP_LOSS_MULTIPLE, 2) if unit_raw is not None else None
+    )
+    cvr_baseline = (
+        round(scope_orders / scope_clicks, 6) if scope_clicks > 0 else None
+    )
+    min_clicks_zero_order = (
+        engine_min_clicks(cvr_baseline).get("min_clicks")
+        if (cvr_baseline is not None and 0 < cvr_baseline < 1)
+        else None
+    )
+    return {
+        "target_acos": target_acos,
+        "aov": aov,
+        "aov_source": aov_source,
+        "unit_cost": unit_cost,
+        "unit_raw": unit_raw,
+        "stop_loss_multiple": _STOP_LOSS_MULTIPLE,
+        "stop_loss_threshold": stop_loss_threshold,
+        "cvr_baseline": cvr_baseline,
+        "min_clicks_zero_order": min_clicks_zero_order,
+    }
+
+
+def _existing_tables(conn, names: tuple[str, ...]) -> set[str]:
+    qs = ",".join("?" * len(names))
+    return {
+        r[0] for r in conn.execute(
+            f"select name from sqlite_master where type='table' and name in ({qs})",
+            names,
+        )
+    }
+
+
+def _load_active_decisions(conn, tables: set[str]) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Load latest non-expired decisions preferring proposed > approved > observing > executed."""
+    if "decision_log" not in tables:
+        return {}, {}
+    now = datetime.now(CST)
+    rows = conn.execute(
+        """select decision_id, rule_id, entity_type, entity_id, action_type,
+                  status, confidence, current_value, proposed_value,
+                  gate_reason, rationale, decided_at, expires_at,
+                  executed_at, cooldown_until
+           from decision_log
+           where status in ('proposed', 'approved', 'observing', 'executed')"""
+    ).fetchall()
+
+    best_kw: dict[str, tuple[tuple[int, str, int], dict]] = {}
+    best_st: dict[str, tuple[tuple[int, str, int], dict]] = {}
+    for r in rows:
+        st = r["status"]
+        # Match engine/run.py: only 'proposed' expires via expires_at; observing rows keep initial expires_at.
+        if st == "proposed" and r["expires_at"]:
+            exp = engine_parse_ts(r["expires_at"])
+            if exp is not None and exp <= now:
+                continue
+        etype = r["entity_type"]
+        if etype == "keyword":
+            bucket, key = best_kw, str(r["entity_id"])
+        elif etype == "search_term":
+            bucket, key = best_st, str(r["entity_id"] or "").strip().lower()
+        else:
+            continue
+        if not key:
+            continue
+        dec = {
+            "decision_id": int(r["decision_id"]),
+            "rule_id": r["rule_id"],
+            "action_type": r["action_type"],
+            "status": st,
+            "confidence": r["confidence"],
+            "current_value": r["current_value"],
+            "proposed_value": r["proposed_value"],
+            "gate_reason": r["gate_reason"],
+            "rationale": r["rationale"],
+            "decided_at": r["decided_at"],
+            "expires_at": r["expires_at"],
+            "executed_at": r["executed_at"],
+            "cooldown_until": r["cooldown_until"],
+        }
+        # Negative priority for rank so smaller tuple = better? Sort key where smaller = higher priority:
+        # (-rank, decided_at, decision_id) with max comparison!
+        score = (-_DECISION_PRIORITY[st], r["decided_at"] or "", int(r["decision_id"]))
+        prev = bucket.get(key)
+        if prev is None or score > prev[0]:
+            bucket[key] = (score, dec)
+    return (
+        {k: v[1] for k, v in best_kw.items()},
+        {k: v[1] for k, v in best_st.items()},
+    )
+
+
+def _load_latest_suppressed(conn, tables: set[str]) -> list[dict]:
+    if "memorial" not in tables:
+        return []
+    row = conn.execute(
+        "select pack_json from memorial order by run_id desc limit 1"
+    ).fetchone()
+    if not row:
+        return []
+    pack = _load_json(row["pack_json"])
+    if not pack:
+        return []
+    sup = pack.get("suppressed")
+    return sup if isinstance(sup, list) else []
+
+
+def _load_rank_target_ids(conn, tables: set[str]) -> set[str]:
+    if "rank_target" not in tables:
+        return set()
+    return {
+        str(r[0]) for r in conn.execute(
+            "select keyword_id from rank_target where status = 'active'"
+        )
+    }
+
+
+def _attach_suppressed(
+    items: list[dict],
+    suppressed: list[dict],
+    *,
+    rank_target_ids: set[str],
+    item_scope_map: dict[str, bool],
+) -> None:
+    """Attach memorial suppressed entries without cross-keyword_id fallback leaks."""
+    if not items or not suppressed:
+        return
+
+    by_key = {it["key"]: it for it in items}
+    exact_rules: dict[str, set[str]] = {it["key"]: set() for it in items}
+    fallback_entries: list[dict] = []
+
+    for s in suppressed:
+        if not isinstance(s, dict):
+            continue
+        rule_id = s.get("rule_id")
+        detail = s.get("detail") if isinstance(s.get("detail"), dict) else {}
+        entry = {
+            "rule_id": rule_id,
+            "reason": s.get("reason"),
+            "note": detail.get("note"),
+            "detail": detail,
+        }
+        dkid = detail.get("keyword_id")
+        if dkid is not None:
+            it = by_key.get(str(dkid))
+            if it is not None and it["granularity"] == "keyword":
+                it["suppressed_reasons"].append(entry)
+                if rule_id:
+                    exact_rules[it["key"]].add(str(rule_id))
+            continue
+
+        if rule_id in _SEARCH_TERM_RULES:
+            term = (detail.get("search_term") or s.get("entity") or "").strip().lower()
+            it = by_key.get(term)
+            if (
+                it is not None
+                and it["granularity"] == "search_term"
+                and item_scope_map.get(it["key"], False)
+                and not (
+                    it["decision"]
+                    and it["decision"].get("status") in ("proposed", "observing")
+                    and it["decision"].get("rule_id") == rule_id
+                )
+            ):
+                it["suppressed_reasons"].append(entry)
+        elif rule_id in _KEYWORD_RULES:
+            fallback_entries.append(s)
+
+    kw_by_label: dict[str, list[dict]] = {}
+    for it in items:
+        if it["granularity"] == "keyword" and item_scope_map.get(it["key"], False):
+            kw_by_label.setdefault(it["label"].strip().lower(), []).append(it)
+
+    for s in fallback_entries:
+        rule_id = s.get("rule_id")
+        detail = s.get("detail") if isinstance(s.get("detail"), dict) else {}
+        entity_l = (s.get("entity") or "").strip().lower()
+        candidates = []
+        for it in kw_by_label.get(entity_l, ()):
+            if rule_id in exact_rules[it["key"]]:
+                continue
+            dec = it["decision"]
+            if dec and dec.get("status") in ("proposed", "observing") and dec.get("rule_id") == rule_id:
+                continue
+            if rule_id == "R31" and it["key"] not in rank_target_ids:
+                continue
+            candidates.append(it)
+
+        if not candidates:
+            continue
+        same_label_count = len(kw_by_label.get(entity_l, ()))
+        if detail.get("cost") is not None and same_label_count > 1:
+            target_cost = float(detail["cost"])
+            diffs = [abs(float(c["cost"]) - target_cost) for c in candidates]
+            min_diff = min(diffs)
+            tol = max(5.0, target_cost * 1.5)
+            candidates = [
+                c for c, d in zip(candidates, diffs)
+                if d <= min_diff + 1e-6 and d <= tol
+            ]
+            if not candidates:
+                continue
+
+        entry = {
+            "rule_id": rule_id,
+            "reason": s.get("reason"),
+            "note": detail.get("note"),
+            "detail": detail,
+        }
+        for it in candidates:
+            it["suppressed_reasons"].append(entry)
+
+
+def _query_waste_rows(
+    conn,
+    granularity: str,
+    start: str,
+    end: str,
+    selected_cids: list[str],
+    campaign_map: dict[str, dict],
+) -> tuple[str, dict[str, dict]]:
+    """Query fact table filtered by campaign_id IN (...) without JOIN row inflation."""
+    qs = ",".join("?" * len(selected_cids))
+
+    def _query_kw() -> list:
+        return conn.execute(
+            f"""select keyword_id,
+                       max(keyword_text) as keyword_text,
+                       match_type,
+                       campaign_id,
+                       coalesce(sum(impressions), 0) as impressions,
+                       coalesce(sum(clicks), 0) as clicks,
+                       coalesce(sum(cost), 0.0) as cost,
+                       coalesce(sum(ads_orders), 0) as orders,
+                       coalesce(sum(ads_sales), 0.0) as sales
+                from fact_keyword_daily
+                where report_date between ? and ?
+                  and campaign_id in ({qs})
+                group by keyword_id, campaign_id, match_type""",
+            (start, end, *selected_cids),
+        ).fetchall()
+
+    def _query_st() -> list:
+        return conn.execute(
+            f"""select search_term,
+                       match_type,
+                       campaign_id,
+                       coalesce(sum(impressions), 0) as impressions,
+                       coalesce(sum(clicks), 0) as clicks,
+                       coalesce(sum(cost), 0.0) as cost,
+                       coalesce(sum(ads_orders), 0) as orders,
+                       coalesce(sum(ads_sales), 0.0) as sales
+                from fact_search_term_daily
+                where report_date between ? and ?
+                  and campaign_id in ({qs})
+                group by search_term, campaign_id, match_type""",
+            (start, end, *selected_cids),
+        ).fetchall()
+
+    if granularity == "keyword":
+        actual_gran, rows = "keyword", _query_kw()
+    elif granularity == "search_term":
+        actual_gran, rows = "search_term", _query_st()
+    else:
+        rows = _query_st()
+        if rows:
+            actual_gran = "search_term"
+        else:
+            rows = _query_kw()
+            actual_gran = "keyword"
+
+    grouped: dict[str, dict] = {}
+    for r in rows:
+        if actual_gran == "keyword":
+            key = str(r["keyword_id"])
+            raw_label = (r["keyword_text"] or "").strip() or key
+        else:
+            raw_label = (r["search_term"] or "").strip()
+            key = raw_label.lower()
+            if not key:
+                continue
+
+        cid = str(r["campaign_id"] or "")
+        cinfo = campaign_map.get(cid) or {}
+        cname = cinfo.get("campaign_name") or cid
+        pf = cinfo.get("portfolio") or "(无)"
+        mt = _normalize_match_type(r["match_type"])
+        imp = int(r["impressions"] or 0)
+        ck = int(r["clicks"] or 0)
+        co = float(r["cost"] or 0.0)
+        od = int(r["orders"] or 0)
+        sa = float(r["sales"] or 0.0)
+
+        item = grouped.setdefault(key, {
+            "key": key,
+            "label": raw_label,
+            "best_label_cost": -1.0,
+            "granularity": actual_gran,
+            "match_types": set(),
+            "portfolios": set(),
+            "impressions": 0,
+            "clicks": 0,
+            "orders": 0,
+            "cost": 0.0,
+            "sales": 0.0,
+            "campaigns": {},
+        })
+        if co > item["best_label_cost"] and raw_label:
+            item["label"] = raw_label
+            item["best_label_cost"] = co
+        if mt:
+            item["match_types"].add(mt)
+        item["portfolios"].add(pf)
+        item["impressions"] += imp
+        item["clicks"] += ck
+        item["orders"] += od
+        item["cost"] += co
+        item["sales"] += sa
+
+        cp = item["campaigns"].setdefault(cid, {
+            "campaign_id": cid,
+            "campaign_name": cname,
+            "portfolio": pf,
+            "match_types": set(),
+            "impressions": 0,
+            "clicks": 0,
+            "orders": 0,
+            "cost": 0.0,
+            "sales": 0.0,
+        })
+        if mt:
+            cp["match_types"].add(mt)
+        cp["impressions"] += imp
+        cp["clicks"] += ck
+        cp["orders"] += od
+        cp["cost"] += co
+        cp["sales"] += sa
+
+    return actual_gran, grouped
+
+
+def _build_waste_items(
+    grouped: dict[str, dict],
+    baseline: dict,
+    *,
+    portfolio: str | None,
+    cooldowns: dict[str, str],
+    kw_decisions: dict[str, dict],
+    st_decisions: dict[str, dict],
+    suppressed: list[dict],
+    rank_target_ids: set[str],
+) -> list[dict]:
+    unit_raw = baseline["unit_raw"]
+    unit_cost = baseline["unit_cost"]
+    threshold = baseline["stop_loss_threshold"]
+    target_acos = baseline["target_acos"]
+    cvr_base = baseline["cvr_baseline"]
+    min_clicks_cache: dict[int, int | None] = {0: baseline["min_clicks_zero_order"]}
+    scope_set = set(SCOPE_PORTFOLIOS)
+    portfolio_allows_scope = portfolio is None or portfolio in scope_set
+
+    items: list[dict] = []
+    item_scope_map: dict[str, bool] = {}
+    for g in grouped.values():
+        ck = g["clicks"]
+        od = g["orders"]
+        co = round(g["cost"], 2)
+        sa = round(g["sales"], 2)
+        # Invariant I5: zero != missing
+        cpc = round(co / ck, 4) if ck > 0 else None
+        cvr = round(od / ck, 6) if ck > 0 else None
+        acos = round(co / sa, 4) if (od > 0 and sa > 0) else None
+        cpa = round(co / od, 2) if od > 0 else None
+
+        stop_loss_units = round(co / unit_raw, 2) if unit_raw else None
+        excess_vs_unit = (
+            round(max(0.0, co - unit_cost), 2)
+            if (od == 0 and unit_cost is not None)
+            else None
+        )
+
+        if cvr_base is not None and 0 < cvr_base < 1:
+            if od not in min_clicks_cache:
+                min_clicks_cache[od] = engine_min_clicks_for_orders(cvr_base, od)
+            min_clicks_needed = min_clicks_cache[od]
+            zero_order_prob = round(math.exp(-ck * cvr_base), 4)
+        else:
+            min_clicks_needed = None
+            zero_order_prob = None
+
+        risk_flags: list[str] = []
+        if od == 0 and threshold is not None and co >= threshold:
+            risk_flags.append("stop_loss")
+        if od == 0 and (co > 0 or ck > 0):
+            risk_flags.append("zero_orders")
+        if acos is not None and acos > target_acos:
+            risk_flags.append("high_acos")
+
+        portfolios_list = sorted(g["portfolios"])
+        item_in_scope = portfolio_allows_scope and any(p in scope_set for p in portfolios_list)
+        gran = g["granularity"]
+        key = g["key"]
+        item_scope_map[key] = item_in_scope
+
+        # Invariant I1: link only real non-expired decisions within engine scope
+        if item_in_scope:
+            decision = kw_decisions.get(key) if gran == "keyword" else st_decisions.get(key)
+            cd_key = f"{gran}:{key}"
+            cooldown_until = cooldowns.get(cd_key)
+        else:
+            decision = None
+            cooldown_until = None
+
+        campaigns_out = []
+        for cp in sorted(g["campaigns"].values(), key=lambda x: (-x["cost"], x["campaign_id"])):
+            c_ck, c_od = cp["clicks"], cp["orders"]
+            c_co, c_sa = round(cp["cost"], 2), round(cp["sales"], 2)
+            campaigns_out.append({
+                "campaign_id": cp["campaign_id"],
+                "campaign_name": cp["campaign_name"],
+                "portfolio": cp["portfolio"],
+                "match_types": sorted(cp["match_types"]),
+                "impressions": cp["impressions"],
+                "clicks": c_ck,
+                "orders": c_od,
+                "cost": c_co,
+                "sales": c_sa,
+                "cpc": round(c_co / c_ck, 4) if c_ck > 0 else None,
+                "cvr": round(c_od / c_ck, 6) if c_ck > 0 else None,
+                "acos": round(c_co / c_sa, 4) if (c_od > 0 and c_sa > 0) else None,
+                "cpa": round(c_co / c_od, 2) if c_od > 0 else None,
+            })
+
+        items.append({
+            "key": key,
+            "label": g["label"],
+            "granularity": gran,
+            "match_types": sorted(g["match_types"]),
+            "portfolios": portfolios_list,
+            "campaign_count": len(campaigns_out),
+            "impressions": g["impressions"],
+            "clicks": ck,
+            "orders": od,
+            "cost": co,
+            "sales": sa,
+            "cpc": cpc,
+            "cvr": cvr,
+            "acos": acos,
+            "cpa": cpa,
+            "stop_loss_units": stop_loss_units,
+            "excess_vs_unit": excess_vs_unit,
+            "min_clicks_needed": min_clicks_needed,
+            "zero_order_prob": zero_order_prob,
+            "risk_flags": risk_flags,
+            "cooldown_until": cooldown_until,
+            "decision": decision,
+            "suppressed_reasons": [],
+            "campaigns": campaigns_out,
+        })
+
+    _attach_suppressed(
+        items,
+        suppressed,
+        rank_target_ids=rank_target_ids,
+        item_scope_map=item_scope_map,
+    )
+    return items
+
+
+def _sort_waste_items(items: list[dict], sort: str) -> list[dict]:
+    if sort == "units":
+        return sorted(
+            items,
+            key=lambda x: (
+                -(x["stop_loss_units"] if x["stop_loss_units"] is not None else -1.0),
+                -x["cost"],
+                -x["clicks"],
+                x["label"],
+            ),
+        )
+    if sort == "clicks":
+        return sorted(items, key=lambda x: (-x["clicks"], -x["cost"], x["label"]))
+    if sort == "excess":
+        return sorted(
+            items,
+            key=lambda x: (
+                -(x["excess_vs_unit"] if x["excess_vs_unit"] is not None else -1.0),
+                -x["cost"],
+                -x["clicks"],
+                x["label"],
+            ),
+        )
+    return sorted(items, key=lambda x: (-x["cost"], -x["clicks"], x["label"]))
+
+
+def _aggregate_roots(items: list[dict], sort: str) -> list[dict]:
+    total_cost = sum(it["cost"] for it in items)
+    agg: dict[str, dict] = {}
+    for it in sorted(items, key=lambda x: (-x["cost"], -x["clicks"], x["label"])):
+        tokens = _tokenize_roots(it["label"])
+        if not tokens:
+            continue
+        is_zero = it["orders"] == 0 and (it["cost"] > 0 or it["clicks"] > 0)
+        for tok in tokens:
+            r = agg.setdefault(tok, {
+                "root": tok,
+                "term_count": 0,
+                "zero_order_term_count": 0,
+                "clicks": 0,
+                "orders": 0,
+                "cost": 0.0,
+                "sales": 0.0,
+                "zero_order_cost": 0.0,
+                "sample_terms": [],
+                "_seen_samples": set(),
+            })
+            r["term_count"] += 1
+            if is_zero:
+                r["zero_order_term_count"] += 1
+            r["clicks"] += it["clicks"]
+            r["orders"] += it["orders"]
+            r["cost"] += it["cost"]
+            r["sales"] += it["sales"]
+            if it["orders"] == 0:
+                r["zero_order_cost"] += it["cost"]
+            lbl = it["label"]
+            if lbl not in r["_seen_samples"] and len(r["sample_terms"]) < 3:
+                r["_seen_samples"].add(lbl)
+                r["sample_terms"].append(lbl)
+
+    out: list[dict] = []
+    for r in agg.values():
+        co = round(r["cost"], 2)
+        sa = round(r["sales"], 2)
+        ck = r["clicks"]
+        od = r["orders"]
+        out.append({
+            "root": r["root"],
+            "term_count": r["term_count"],
+            "zero_order_term_count": r["zero_order_term_count"],
+            "clicks": ck,
+            "orders": od,
+            "cost": co,
+            "sales": sa,
+            "cvr": round(od / ck, 6) if ck > 0 else None,
+            "acos": round(co / sa, 4) if (od > 0 and sa > 0) else None,
+            "zero_order_cost": round(r["zero_order_cost"], 2),
+            "cost_share": round(co / total_cost, 4) if total_cost > 0 else None,
+            "sample_terms": r["sample_terms"],
+        })
+
+    if sort == "clicks":
+        out.sort(key=lambda x: (-x["clicks"], -x["cost"], x["root"]))
+    elif sort in ("units", "excess"):
+        out.sort(key=lambda x: (-x["zero_order_cost"], -x["cost"], x["root"]))
+    else:
+        out.sort(key=lambda x: (-x["cost"], -x["zero_order_cost"], x["root"]))
+    return out
+
+
+def _summarize_waste(matched: list[dict], unit_cost: float | None) -> dict:
+    return {
+        "total_matched": len(matched),
+        "zero_order_count": sum(1 for it in matched if "zero_orders" in it["risk_flags"]),
+        "stop_loss_count": sum(1 for it in matched if "stop_loss" in it["risk_flags"]),
+        "high_acos_count": sum(1 for it in matched if "high_acos" in it["risk_flags"]),
+        "zero_order_spend": round(
+            sum((float(it["cost"]) for it in matched if it["orders"] == 0), 0.0), 2
+        ),
+        "high_acos_spend": round(
+            sum((float(it["cost"]) for it in matched if "high_acos" in it["risk_flags"]), 0.0), 2
+        ),
+        "excess_above_unit_cost": (
+            round(
+                sum(
+                    (max(0.0, float(it["cost"]) - unit_cost) for it in matched if it["orders"] == 0),
+                    0.0,
+                ),
+                2,
+            )
+            if unit_cost is not None
+            else None
+        ),
+        "in_decision_count": sum(1 for it in matched if it["decision"] is not None),
+        "cooldown_count": sum(1 for it in matched if it["cooldown_until"] is not None),
+    }
+
+
+@router.get("/waste-audit")
+def waste_audit(
+    granularity: Annotated[Literal["keyword", "search_term", "root"], Query()] = "keyword",
+    days: Annotated[int, Query(ge=1, le=60)] = 14,
+    portfolio: str | None = None,
+    risk: Annotated[Literal["all", "stop_loss", "zero_orders", "high_acos"], Query()] = "all",
+    sort: Annotated[Literal["cost", "units", "clicks", "excess"], Query()] = "cost",
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+):
+    """浪费审计面板：按投放词 / 搜索词 / 词根聚合，关联止损线、决策账本与抑制原因。"""
+    _validate_waste_params(granularity, days, risk, sort, limit)
+    pf_filter = portfolio if (portfolio is not None and portfolio != "") else None
+    in_engine_scope = bool(pf_filter and pf_filter in SCOPE_PORTFOLIOS)
+
+    with read_conn() as conn:
+        start, end, latest_data_date = _resolve_waste_window(conn, days, pf_filter)
+        window = {
+            "start": start,
+            "end": end,
+            "days": days,
+            "excluded_tail_days": DEFAULT_ATTR_EXCLUDE_DAYS,
+            "latest_data_date": latest_data_date,
+        }
+        scope_info = {
+            "portfolio": pf_filter,
+            "in_engine_scope": in_engine_scope,
+            "engine_scope_label": SCOPE_LABEL,
+        }
+
+        campaign_map, portfolios_out = _load_campaign_window(conn, start, end)
+        if pf_filter is None:
+            selected_cids = list(campaign_map.keys())
+        elif pf_filter == "(无)":
+            selected_cids = [
+                cid for cid, c in campaign_map.items() if c["portfolio"] == "(无)"
+            ]
+        else:
+            selected_cids = [
+                cid for cid, c in campaign_map.items() if c["portfolio_name"] == pf_filter
+            ]
+
+        baseline_full = _compute_waste_baseline(campaign_map, selected_cids, pf_filter)
+        baseline_out = {k: v for k, v in baseline_full.items() if k != "unit_raw"}
+
+        if not latest_data_date or not selected_cids:
+            note = (
+                "库里还没有广告活动事实数据。"
+                if not latest_data_date
+                else f"窗口 {start} ~ {end} 内所选组合没有活动数据。"
+            )
+            return {
+                "status": "no_data",
+                "note": note,
+                "window": window,
+                "scope": scope_info,
+                "baseline": baseline_out,
+                "summary": _summarize_waste([], baseline_out["unit_cost"]),
+                "items": [],
+                "roots": [],
+                "portfolios": portfolios_out,
+            }
+
+        actual_gran, grouped = _query_waste_rows(
+            conn, granularity, start, end, selected_cids, campaign_map,
+        )
+        if not grouped:
+            return {
+                "status": "no_data",
+                "note": f"窗口 {start} ~ {end} 内没有{'投放词' if granularity == 'keyword' else '搜索词'}数据。",
+                "window": window,
+                "scope": scope_info,
+                "baseline": baseline_out,
+                "summary": _summarize_waste([], baseline_out["unit_cost"]),
+                "items": [],
+                "roots": [],
+                "portfolios": portfolios_out,
+            }
+
+        tables = _existing_tables(conn, ("decision_log", "memorial", "rank_target"))
+        cooldowns = active_cooldowns(conn) if "decision_log" in tables else {}
+        kw_decisions, st_decisions = _load_active_decisions(conn, tables)
+        suppressed = _load_latest_suppressed(conn, tables)
+        rank_target_ids = _load_rank_target_ids(conn, tables)
+
+    all_items = _build_waste_items(
+        grouped,
+        baseline_full,
+        portfolio=pf_filter,
+        cooldowns=cooldowns,
+        kw_decisions=kw_decisions,
+        st_decisions=st_decisions,
+        suppressed=suppressed,
+        rank_target_ids=rank_target_ids,
+    )
+    if risk == "all":
+        matched = all_items
+    else:
+        matched = [it for it in all_items if risk in it["risk_flags"]]
+
+    matched = _sort_waste_items(matched, sort)
+    summary_out = _summarize_waste(matched, baseline_out["unit_cost"])
+    roots_all = _aggregate_roots(matched, sort)
+    items_out = matched[:limit]
+    roots_out = roots_all[:limit]
+
+    has_output = bool(roots_out if granularity == "root" else items_out)
+    status = "ok" if has_output else "empty"
+    note = None
+    if not has_output:
+        note = f"窗口 {start} ~ {end} 有数据，但筛选条件 risk={risk} 下无命中对象。"
+    elif not in_engine_scope:
+        note = (
+            f"当前视图超出引擎默认作业范围（{SCOPE_LABEL}），"
+            "范围外对象仅展示只读事实，不关联决策审批。"
+        )
+    elif granularity == "root" and actual_gran == "keyword":
+        note = "当前窗口无搜索词明细，词根聚合已回退到投放词维度。"
+
+    return {
+        "status": status,
+        "note": note,
+        "window": window,
+        "scope": scope_info,
+        "baseline": baseline_out,
+        "summary": summary_out,
+        "items": items_out,
+        "roots": roots_out,
+        "portfolios": portfolios_out,
     }

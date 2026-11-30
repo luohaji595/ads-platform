@@ -458,6 +458,8 @@ function AssumptionsCard() {
 // ───────────────────────── 页面 ─────────────────────────
 
 export default function AgentPanel({ signal }: { signal?: number }) {
+  const [policyEpoch, setPolicyEpoch] = useState(0)
+  const combinedSignal = (signal ?? 0) + policyEpoch
   return (
     <div>
       <div className="card tight">
@@ -467,7 +469,8 @@ export default function AgentPanel({ signal }: { signal?: number }) {
         </h2>
         <SummaryStrip />
       </div>
-      <PolicyList signal={signal} />
+      <PolicyList signal={combinedSignal} onChanged={() => setPolicyEpoch((n) => n + 1)} />
+      <PolicyList mode="active" signal={combinedSignal} />
       <ObjectionsCard />
       <AssumptionsCard />
       <details className="disclosure">

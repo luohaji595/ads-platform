@@ -37,7 +37,7 @@ from api.routes import (  # noqa: E402
 # 两边不等时顶栏直接红字提示 —— 这个工作台是「改前端忘记 build」「重启后端没重载」
 # 都会发生的单人项目，让人对着白屏猜原因是最贵的失败方式。
 # 加/删/改接口返回结构时**必须**同时改这里的数字和前端那个常量。
-API_VERSION = 3
+API_VERSION = 4
 
 app = FastAPI(
     title="广告工作台",

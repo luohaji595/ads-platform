@@ -11,6 +11,7 @@ export function QuestionsCard({
   setCrossed,
   setFreeText,
   busy,
+  readOnly = false,
   onSubmit,
 }: {
   questions: Question[]
@@ -21,6 +22,7 @@ export function QuestionsCard({
   setCrossed: (v: Record<string, number[]>) => void
   setFreeText: (v: Record<string, string>) => void
   busy: boolean
+  readOnly?: boolean
   onSubmit: (q: Question, skipped?: boolean) => void
 }) {
   return (
@@ -63,6 +65,7 @@ export function QuestionsCard({
                     <label className="small" style={{ flex: 1 }}>
                       <input
                         type="checkbox"
+                        disabled={busy || readOnly}
                         checked={sel.includes(i)}
                         onChange={() => {
                           const next = sel.includes(i) ? sel.filter((x) => x !== i) : [...sel, i]
@@ -78,6 +81,7 @@ export function QuestionsCard({
                     </label>
                     <button
                       type="button"
+                      disabled={busy || readOnly}
                       className={`cross-btn ${isCrossed ? 'active' : ''}`}
                       title="这个方向以后别再问（90 天内）"
                       onClick={() => {
@@ -95,15 +99,16 @@ export function QuestionsCard({
             <div className="row" style={{ marginTop: 6 }}>
               <input
                 type="text"
+                disabled={busy || readOnly}
                 placeholder="补充依据（可选）"
                 value={freeText[k] || ''}
                 onChange={(e) => setFreeText({ ...freeText, [k]: e.target.value })}
                 style={{ flex: 1 }}
               />
-              <button className="btn" disabled={busy} onClick={() => onSubmit(q, true)}>
+              <button className="btn" disabled={busy || readOnly} onClick={() => onSubmit(q, true)}>
                 跳过
               </button>
-              <button className="btn primary" disabled={busy} onClick={() => onSubmit(q)}>
+              <button className="btn primary" disabled={busy || readOnly} onClick={() => onSubmit(q)}>
                 提交
               </button>
             </div>

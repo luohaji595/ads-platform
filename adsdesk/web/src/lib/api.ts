@@ -7,7 +7,7 @@ const BASE = '/api'
  * 不一致时顶栏会红字提示：这个项目只有一个人改，最容易的失败不是写错逻辑，
  * 而是「改了接口没重启」或「改了前端没 build」，然后对着一个空白页面猜半天。
  */
-export const EXPECT_API = 3
+export const EXPECT_API = 4
 
 export type Health = { ok: boolean; api_version?: number; db: string; db_exists: boolean }
 
@@ -361,6 +361,15 @@ export type AgentView = {
   evals?: AgentEval[]
 }
 
+export type MemorialListItem = {
+  run_id: number
+  business_day: string
+  created_at: string
+  agent_state: string
+  bytes: number
+  report_path: string
+}
+
 export type MemorialToday = {
   run_id: number
   business_day: string
@@ -371,6 +380,23 @@ export type MemorialToday = {
   decisions: Decision[]
   agent: AgentView
 }
+
+export const getMemorialToday = () => get<MemorialToday>('/memorial/today')
+
+export const getMemorialList = (limit = 30) =>
+  get<{ runs: MemorialListItem[] }>(`/memorial/list?limit=${limit}`)
+
+export const getMemorialByRun = (runId: number) =>
+  get<MemorialToday>(`/memorial/${runId}`)
+
+export const approveDecision = (body: {
+  decision_id: number
+  status: 'approved' | 'rejected'
+  override?: boolean
+  override_reason?: string
+  reject_reason?: string
+  reject_reason_code?: string
+}) => post<{ ok: boolean; detail: any }>('/approve/decision', body)
 
 export type FunnelPoint = {
   date: string
@@ -441,7 +467,7 @@ export type MarketDailyRow = {
 }
 
 export type CockpitSummary = {
-  funnel: { window: { start: string; end: string }; series: FunnelPoint[]; totals: Record<string, number | null> } | { error: string }
+  funnel: { window: { start: string; end: string; days?: number }; series: FunnelPoint[]; totals: Record<string, number | null> } | { error: string }
   portfolios: { portfolios: { name: string; clicks: number; orders: number; cvr: number | null; cvr_lo: number; cvr_hi: number; cost: number; acos: number | null }[] } | { error: string }
   conflicts: { conflict_count: number; abnormal_count: number; conflicts: { keyword_text: string; campaigns: CampaignInConflict[] }[] } | { error: string }
   keywords: { keywords: { keyword_text: string; clicks: number; orders: number; cost: number; cpc: number | null; cvr: number | null; acos: number | null; campaign_count: number }[] } | { error: string }
@@ -468,6 +494,192 @@ export type CockpitSummary = {
     filled?: any[]
     filled_count?: number
   } | { error: string }
+}
+
+export const getCockpitSummary = (days?: number, portfolio?: string | null) => {
+  const qs = new URLSearchParams()
+  if (days != null) qs.set('days', String(days))
+  if (portfolio) qs.set('portfolio', portfolio)
+  const q = qs.toString()
+  return get<CockpitSummary>(`/cockpit/summary${q ? `?${q}` : ''}`)
+}
+
+// ───────────────────────────── 浪费审计（Option A Step 1） ─────────────────────────────
+
+export type WasteAuditGranularity = 'keyword' | 'search_term' | 'root'
+export type WasteAuditRisk = 'all' | 'stop_loss' | 'zero_orders' | 'high_acos'
+export type WasteAuditSort = 'cost' | 'units' | 'clicks' | 'excess'
+
+export type WasteAuditWindow = {
+  start: string
+  end: string
+  days: number
+  excluded_tail_days: number
+  latest_data_date: string | null
+}
+
+export type WasteAuditScope = {
+  portfolio: string | null
+  in_engine_scope: boolean
+  engine_scope_label: string
+}
+
+export type WasteAuditBaseline = {
+  target_acos: number
+  aov: number | null
+  aov_source: string | null
+  unit_cost: number | null
+  stop_loss_multiple: number
+  stop_loss_threshold: number | null
+  cvr_baseline: number | null
+  min_clicks_zero_order: number | null
+}
+
+export type WasteAuditSummary = {
+  total_matched: number
+  zero_order_count: number
+  stop_loss_count: number
+  high_acos_count: number
+  zero_order_spend: number
+  high_acos_spend: number
+  excess_above_unit_cost: number | null
+  in_decision_count: number
+  cooldown_count: number
+}
+
+export type WasteAuditDecision = {
+  decision_id: number
+  rule_id: string
+  action_type: string
+  status: string
+  confidence?: string | null
+  current_value: string | null
+  proposed_value: string | null
+  gate_reason: string | null
+  rationale?: string | null
+  decided_at?: string | null
+  expires_at?: string | null
+  executed_at?: string | null
+  override_reason?: string | null
+  ticket_id?: string | null
+  cooldown_until: string | null
+}
+
+export type WasteAuditSuppressedReason = {
+  rule_id: string
+  reason: string
+  note: string | null
+  detail?: Record<string, unknown> | null
+}
+
+export type WasteAuditCampaign = {
+  campaign_id: string
+  campaign_name: string
+  portfolio?: string | null
+  ad_group_id?: string | null
+  keyword_id?: string | null
+  match_type?: string | null
+  match_types?: string[]
+  bid?: number | null
+  impressions?: number
+  clicks: number
+  orders: number
+  cost: number
+  sales: number
+  cpc?: number | null
+  cvr?: number | null
+  acos: number | null
+  cpa?: number | null
+  in_engine_scope?: boolean
+}
+
+export type WasteAuditItem = {
+  key: string
+  label: string
+  granularity: WasteAuditGranularity | string
+  match_types: string[]
+  portfolios: string[]
+  campaign_count: number
+  impressions: number
+  clicks: number
+  orders: number
+  cost: number
+  sales: number
+  cpc: number | null
+  cvr: number | null
+  acos: number | null
+  cpa: number | null
+  stop_loss_units: number | null
+  excess_vs_unit: number | null
+  min_clicks_needed: number | null
+  zero_order_prob: number | null
+  risk_flags: string[]
+  cooldown_until: string | null
+  decision: WasteAuditDecision | null
+  suppressed_reasons: WasteAuditSuppressedReason[]
+  campaigns: WasteAuditCampaign[]
+}
+
+export type WasteAuditRoot = {
+  root: string
+  ngram?: number
+  term_count: number
+  zero_order_term_count: number
+  clicks: number
+  orders: number
+  cost: number
+  sales: number
+  cvr?: number | null
+  acos: number | null
+  zero_order_cost: number
+  cost_share: number | null
+  sample_terms: string[]
+}
+
+export type WasteAuditPortfolio = {
+  name: string
+  in_engine_scope?: boolean
+  campaign_count?: number
+  clicks?: number
+  orders?: number
+  cost?: number
+  sales?: number
+  cvr?: number | null
+  acos?: number | null
+  aov?: number | null
+}
+
+export type WasteAuditResponse = {
+  status: 'ok' | 'empty' | 'no_data'
+  note: string | null
+  window: WasteAuditWindow
+  scope: WasteAuditScope
+  baseline: WasteAuditBaseline
+  summary: WasteAuditSummary
+  items: WasteAuditItem[]
+  roots: WasteAuditRoot[]
+  portfolios: (string | WasteAuditPortfolio)[]
+}
+
+export type WasteAuditQuery = {
+  granularity?: WasteAuditGranularity
+  days?: number
+  portfolio?: string | null
+  risk?: WasteAuditRisk
+  sort?: WasteAuditSort
+  limit?: number
+}
+
+export const getWasteAudit = (query: WasteAuditQuery = {}) => {
+  const qs = new URLSearchParams()
+  if (query.granularity) qs.set('granularity', query.granularity)
+  if (query.days != null) qs.set('days', String(query.days))
+  if (query.portfolio) qs.set('portfolio', query.portfolio)
+  if (query.risk) qs.set('risk', query.risk)
+  if (query.sort) qs.set('sort', query.sort)
+  if (query.limit != null) qs.set('limit', String(query.limit))
+  const q = qs.toString()
+  return get<WasteAuditResponse>(`/cockpit/waste-audit${q ? `?${q}` : ''}`)
 }
 // ---------------------------------------------------------------- 对话
 
